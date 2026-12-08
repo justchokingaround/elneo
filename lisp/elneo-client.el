@@ -541,13 +541,18 @@ yields vectors, and `member' never matches a vector."
 (defun elneo-client--on-update-new-message (profile event)
   "Handle updateNewMessage for PROFILE: update the room, notify UIs."
   (let* ((room-id (alist-get 'room_id event))
+         (member-p (equal (alist-get 'msgtype event) "m.member"))
          (record (elneo-room-get profile room-id)))
     (when record
       ;; Update the preview immediately; a fresh updateRoom also follows.
+      ;; Member system lines (joins/leaves/renames) are not chat activity
+      ;; and must not bump the room or overwrite its preview; only advance
+      ;; :last-event-id so read-markers can pass over them.
       (setq record (copy-sequence record))
-      (plist-put record :preview (alist-get 'body event))
+      (unless member-p
+        (plist-put record :preview (alist-get 'body event))
+        (plist-put record :last-activity (alist-get 'ts event)))
       (plist-put record :last-event-id (alist-get 'event_id event))
-      (plist-put record :last-activity (alist-get 'ts event))
       (puthash (cons profile room-id) record elneo--rooms))
     (run-hook-with-args 'elneo-new-message-hook
                         (list :profile profile

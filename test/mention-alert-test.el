@@ -220,5 +220,27 @@
                        t)
                   t))
 
+    ;; Member events must not overwrite a room's bar preview or
+    ;; activity timestamp, only advance :last-event-id.
+    (let ((elneo--rooms (make-hash-table :test 'equal))
+          (elneo-new-message-hook nil))
+      (puthash (cons "p" "!r:hs")
+               (list :profile "p" :room-id "!r:hs"
+                     :preview "real message"
+                     :last-activity 1000
+                     :last-event-id "$msg")
+               elneo--rooms)
+      (elneo-client--on-update-new-message
+       "p" '((room_id . "!r:hs") (event_id . "$leave")
+             (sender . "@u:hs") (body . "cashmere left the room")
+             (ts . 2000) (msgtype . "m.member")))
+      (let ((rec (elneo-room-get "p" "!r:hs")))
+        (mx-check "member event keeps preview"
+                  (plist-get rec :preview) "real message")
+        (mx-check "member event keeps last-activity"
+                  (plist-get rec :last-activity) 1000)
+        (mx-check "member event advances last-event-id"
+                  (plist-get rec :last-event-id) "$leave")))
+
   (message "results: %d passed, %d failed" pass fail)
   (when (> fail 0) (kill-emacs 1))))

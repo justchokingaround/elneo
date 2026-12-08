@@ -1703,32 +1703,52 @@ fn chunk_has_undecrypted(chunk: &[TimelineEvent]) -> bool {
     chunk.iter().any(|item| item.kind.is_utd())
 }
 
+/// Pick the room-bar activity/preview from a newest-first page of
+/// renderable entries, skipping `m.member` system lines (joins, leaves,
+/// kicks, renames).  The newest event id overall still wins so
+/// read-marker pass-over can clear past trailing membership events.
+fn latest_activity_from_entries(
+    entries: Vec<MessageEntry>,
+) -> (Option<u64>, Option<String>, Option<String>) {
+    let newest_id = entries.first().map(|e| e.event_id.clone());
+    match entries.into_iter().find(|e| e.msgtype != "m.member") {
+        Some(entry) => (
+            Some(entry.ts),
+            Some(entry.body),
+            newest_id.or(Some(entry.event_id)),
+        ),
+        None => (None, None, newest_id),
+    }
+}
+
 /// Fetch the newest message events (a small backward window) to
 /// populate last-activity data for a room.
 ///
 /// The window matters: the single newest event in a room is often a
 /// state event or a reaction, not a message — a join or a topic
 /// change on a channel that has not seen a message in years must not
-/// sort it to the top.  The newest *renderable* message in the window
-/// wins (and gives the bar preview the real last message); a window
-/// without any falls back to the *oldest* raw timestamp it saw, since
-/// the last real activity is at least that old — quiet rooms stay low
-/// in the activity sort either way.
+/// sort it to the top.  The newest real message (non-`m.member`) in
+/// the window wins (and gives the bar preview the real last message);
+/// a window without any falls back to the *oldest* raw timestamp it
+/// saw, since the last real activity is at least that old — quiet
+/// rooms stay low in the activity sort either way.
 async fn latest_event_local(room: &Room) -> RoomLocal {
     let mut options = MessagesOptions::backward();
     options.limit = 20u32.into();
     match room.messages(options).await {
         Ok(messages) => {
             let entries = messages_to_entries(&messages.chunk, room, None).await;
-            match entries.into_iter().next() {
-                Some(entry) => RoomLocal {
-                    last_activity: Some(entry.ts),
-                    last_event_preview: Some(entry.body),
-                    last_event_id: Some(entry.event_id),
+            let (last_activity, last_event_preview, last_event_id) =
+                latest_activity_from_entries(entries);
+            match last_activity {
+                Some(ts) => RoomLocal {
+                    last_activity: Some(ts),
+                    last_event_preview,
+                    last_event_id,
                     ..Default::default()
                 },
                 None => {
-                    // No renderable message in the window: no preview,
+                    // No real message in the window: no preview,
                     // but the activity sort still needs a timestamp.
                     RoomLocal {
                         last_activity: messages
@@ -1737,7 +1757,7 @@ async fn latest_event_local(room: &Room) -> RoomLocal {
                             .and_then(|ev| ev.timestamp)
                             .map(ts_u64),
                         last_event_preview: None,
-                        last_event_id: None,
+                        last_event_id,
                         ..Default::default()
                     }
                 }
@@ -3616,10 +3636,12 @@ pub(crate) async fn on_room_member(
     };
     let ts = ts_u64(ev.origin_server_ts);
     {
+        // Membership changes (joins, leaves, kicks, renames) are not
+        // chat activity: keep `last_activity` and `last_event_preview`
+        // untouched so a bridged user leaving a guild does not bump
+        // every channel to the top of the bar or overwrite previews.
         let mut locals = daemon.room_locals.lock().await;
         let local = locals.entry(room.room_id().to_owned()).or_default();
-        local.last_activity = Some(ts);
-        local.last_event_preview = Some(body.clone());
         note_last_event(local, ev.event_id.as_str());
         note_event_ts(&mut local.event_ts, ev.event_id.as_ref(), ts);
     }
@@ -4065,13 +4087,12 @@ pub(crate) fn on_fully_read(
 }
 
 /// The subdued system line for a timeline `m.room.member` state
-/// event (joins, leaves, kicks, bans, display-name changes).  The
-/// sentence is built daemon-side because the same line feeds the
-/// room-list preview.  Ruma's `membership_change` walks the spec's
-/// transition table (kicked, invitation rejected, profile changes
-/// and so on); no-op and avatar-only changes render nothing.
-/// Avatar-only bumps are noise — Element shows them, elneo keeps
-/// the system lines to facts about membership and names.
+/// event (joins, leaves, kicks, bans, display-name changes).  Ruma's
+/// `membership_change` walks the spec's transition table (kicked,
+/// invitation rejected, profile changes and so on); no-op and
+/// avatar-only changes render nothing.  Avatar-only bumps are noise
+/// — Element shows them, elneo keeps the system lines to facts about
+/// membership and names.
 fn member_body(
     names: &HashMap<String, String>,
     own_id: &UserId,

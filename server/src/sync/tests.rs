@@ -2171,3 +2171,51 @@ fn sticker_content_carries_relations() {
     assert_eq!(thread_reply["is_falling_back"], false);
     assert_eq!(thread_reply["m.in_reply_to"]["event_id"], "$r:hs");
 }
+
+#[test]
+fn latest_activity_skips_member_system_lines() {
+    let mk = |id: &str, ts: u64, msgtype: &str, body: &str| MessageEntry {
+        event_id: id.into(),
+        sender: "@u:hs".into(),
+        sender_name: None,
+        sender_avatar: None,
+        sender_trust: None,
+        body: body.into(),
+        formatted_body: None,
+        ts,
+        msgtype: msgtype.into(),
+        is_own: false,
+        media: None,
+        reply_to: None,
+        thread_root: None,
+        reactions: None,
+        edited: None,
+        redacted: None,
+        geo: None,
+        mentions: None,
+        poll: None,
+    };
+
+    // Newest-first window: trailing leave must not overwrite preview
+    // or activity timestamp, while newest event id still advances.
+    let entries = vec![
+        mk("$leave:hs", 2000, "m.member", "cashmere left the room"),
+        mk("$msg:hs", 1000, "m.text", "real message"),
+    ];
+    assert_eq!(
+        latest_activity_from_entries(entries),
+        (
+            Some(1000),
+            Some("real message".into()),
+            Some("$leave:hs".into())
+        )
+    );
+
+    // Window with only member events yields no preview/activity,
+    // keeping the newest event id for read-marker pass-over.
+    let only_member = vec![mk("$join:hs", 3000, "m.member", "cashmere joined the room")];
+    assert_eq!(
+        latest_activity_from_entries(only_member),
+        (None, None, Some("$join:hs".into()))
+    );
+}
