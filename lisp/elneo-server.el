@@ -255,6 +255,35 @@ auto-restart scheduler) want."
   "Return non-nil if elneo-server process is alive for PROFILE."
   (process-live-p (elneo-server--get-process profile)))
 
+(declare-function elneo--daemon-data-dir "elneo-client" (profile))
+
+(defun elneo-server--instance-owner (profile)
+  "Pid of the live elneo-server that holds PROFILE's instance lock, or nil.
+The daemon takes an advisory lock (`daemon.lock', released by the
+kernel when it dies) and writes its pid into it; a second daemon for
+the same profile exits at once with status 1.  That is what happens
+when another Emacs already started the daemon: this Emacs owns no
+process object, so `elneo-server-live-p' says nil, and every start it
+attempts dies stillborn while the real daemon keeps serving its own
+Emacs.  Reading the pid here lets a caller tell that case (the daemon
+is up, but not ours) from a profile with no daemon at all.
+The pid is trusted only when that process really is an elneo-server:
+pids get reused, and a stale lock file must not block a start."
+  (let ((file (expand-file-name "daemon.lock" (elneo--daemon-data-dir profile))))
+    (when (file-readable-p file)
+      (let ((pid (string-trim
+                  (with-temp-buffer
+                    (insert-file-contents file)
+                    (buffer-string)))))
+        (when (and (string-match-p "\\`[0-9]+\\'" pid)
+                   ;; `process-attributes' (not /proc) so the Mac works too;
+                   ;; comm is truncated to 15 bytes, enough for the name.
+                   (let ((attrs (process-attributes (string-to-number pid))))
+                     (and attrs
+                          (string-search "elneo-server"
+                                         (or (alist-get 'comm attrs) "")))))
+          pid)))))
+
 (defun elneo-server--ensure-callbacks (profile)
   "Ensure callback table exists for PROFILE, with its defaults.
 Always re-asserts the greeting handler, however this session came to
@@ -708,6 +737,12 @@ corrupt the framed event stream."
   (interactive (list (read-string "Profile name: " elneo-default-profile)))
   (when (elneo-server-live-p profile)
     (user-error "Matrix server already running for profile: %s" profile))
+  ;; Another Emacs owns this profile's daemon.  Spawning a second one
+  ;; only piles up stillborn processes (the instance lock refuses them)
+  ;; that report "not logged in" and get restarted forever.
+  (when-let* ((owner (elneo-server--instance-owner profile)))
+    (user-error "Matrix [%s] daemon runs in another Emacs (pid %s); stop it there, or M-x elneo-quit, then start this one"
+                profile owner))
 
   (elneo-server--ensure-callbacks profile)
 
@@ -736,9 +771,12 @@ corrupt the framed event stream."
                        args)))
       ;; A start — automatic or manual — takes over from any pending
       ;; or armed auto-restart: the deliberate-stop suppression ends
-      ;; here, and the restarter's attempts counter is reset (a
-      ;; successful start is the definition of "back to normal"; a
-      ;; still-born one records "offline" via the sentinel again).
+      ;; here.  The restarter's attempts counter is NOT reset here: a
+      ;; still-born start (bad config, another instance's lock) would
+      ;; then loop at the first backoff step forever, which is exactly
+      ;; how 38 restarts went by in 19 minutes.  A start only counts
+      ;; once the session syncs ("synced" resets it, see
+      ;; `elneo-client--on-session-sync-state').
       (setq elneo-server--manual-stops
             (assoc-delete-all profile elneo-server--manual-stops))
       (set-process-query-on-exit-flag proc nil)

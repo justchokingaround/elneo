@@ -926,10 +926,26 @@ handlers note in `elneo-client--activate'.)"
 (defun elneo-client--activate (profile)
   "Bring PROFILE online: check session, then sync and list rooms."
   (unless (elneo-server-live-p profile)
-    (elneo-server-start profile))
+    ;; Another Emacs may be the one serving PROFILE.  Its daemon holds
+    ;; the profile's instance lock, and the client protocol is the
+    ;; child's own stdin/stdout, so there is nothing to attach to: a
+    ;; start here would only spawn a daemon that exits at once (lock),
+    ;; answer nothing, and be restarted again.  Say it once and stand
+    ;; down, instead of a "not logged in" every 30 s.
+    (if-let* ((owner (elneo-server--instance-owner profile)))
+        (progn
+          (elneo-client--reset-restart-state profile)
+          (message "Matrix [%s] daemon runs in another Emacs (pid %s) — Matrix lives there; M-x elneo-quit there hands it over"
+                   profile owner))
+      (elneo-server-start profile)))
   ;; Re-assert the greeting handler however this session's tables came
   ;; to be (stale build, hot reload): the gate below depends on having
   ;; processed it.
+  (when (elneo-server-live-p profile)
+    (elneo-client--activate-live profile)))
+
+(defun elneo-client--activate-live (profile)
+  "Continue activation for PROFILE, once its daemon is this Emacs's."
   (elneo-server--ensure-callbacks profile)
   ;; Client handlers register only after the gate passes, inside the
   ;; getSession callback: an activation that is about to be blocked
@@ -981,7 +997,18 @@ once the new daemon comes back online."
                          (push (car account) running)))
                      (nreverse running)))))
     (if (null targets)
-        (user-error "No running elneo-server daemon")
+        ;; Not ours: name the Emacs that has it instead of the bare error
+        ;; — restarting here could not work anyway (the instance lock is
+        ;; the other daemon's), and that message is the whole diagnosis.
+        (if-let* ((owners (seq-filter
+                           (lambda (account)
+                             (elneo-server--instance-owner (car account)))
+                           elneo-accounts)))
+            (user-error "Matrix daemons run in another Emacs (pid %s) — stop them there first, or M-x elneo-quit there"
+                        (mapconcat (lambda (account)
+                                     (elneo-server--instance-owner (car account)))
+                                   owners ", "))
+          (user-error "No running elneo-server daemon"))
       (dolist (p targets)
         (message "Matrix [%s] restarting daemon" p)
         ;; `elneo-server-stop' waits for the process to exit, so the
